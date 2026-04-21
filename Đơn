@@ -1,0 +1,398 @@
+#include "stm32f4xx_hal.h"
+
+/* ======================== MACROS ======================== */
+#define TIMER_FREE_RUN    0xFFFFFFFFUL
+#define ELAPSED(start, now) ((uint32_t)((now) - (start)))
+#define PULSE_WIDTH_US    200U
+
+#define OUT1_PIN GPIO_PIN_7
+#define OUT1_PORT GPIOC
+#define OUT2_PIN GPIO_PIN_6
+#define OUT2_PORT GPIOD
+#define OUT3_PIN GPIO_PIN_4
+#define OUT3_PORT GPIOD
+#define OUT4_PIN GPIO_PIN_6
+#define OUT4_PORT GPIOC
+#define OUT5_PIN GPIO_PIN_5
+#define OUT5_PORT GPIOB
+#define OUT6_PIN GPIO_PIN_11
+#define OUT6_PORT GPIOC
+
+#define IN1_PIN GPIO_PIN_7
+#define IN1_PORT GPIOB
+#define IN2_PIN GPIO_PIN_9
+#define IN2_PORT GPIOB
+#define IN3_PIN GPIO_PIN_5
+#define IN3_PORT GPIOE
+
+#define EN_PIN GPIO_PIN_11
+#define EN_PORT GPIOB
+
+#define ADC_CHANNEL ADC_CHANNEL_7
+
+/* ======================== TYPEDEF ======================== */
+typedef enum {A11,A12,A13,A14} StateA1_t;
+typedef enum {A21,A22,A23,A24} StateA2_t;
+typedef enum {B11,B12,B13,B14} StateB1_t;
+typedef enum {B21,B22,B23,B24} StateB2_t;
+typedef enum {C11,C12,C13,C14} StateC1_t;
+typedef enum {C21,C22,C23,C24} StateC2_t;
+
+/* ======================== GLOBAL ======================== */
+TIM_HandleTypeDef htim2;
+ADC_HandleTypeDef hadc1;
+
+StateA1_t SA1=A11;
+StateA2_t SA2=A21;
+StateB1_t SB1=B11;
+StateB2_t SB2=B21;
+StateC1_t SC1=C11;
+StateC2_t SC2=C21;
+
+uint32_t tStartA1, tStartA2;
+uint32_t tStartB1, tStartB2;
+uint32_t tStartC1, tStartC2;
+
+uint16_t alpha=2000;
+uint16_t T=100;
+uint16_t n=1;
+
+uint16_t kA1=0, kA2=0;
+uint16_t kB1=0, kB2=0;
+uint16_t kC1=0, kC2=0;
+
+/* ======================== PROTOTYPES ======================== */
+void SystemClock_Config(void);
+void GPIO_InitAll(void);
+void TIM2_Init(void);
+void ADC1_Init(void);
+uint16_t ADC_read(void);
+uint16_t mapAlpha(uint16_t adc);
+
+/* ======================== INLINE ======================== */
+static inline uint8_t READ(GPIO_TypeDef* port, uint16_t pin)
+{
+    return (port->IDR & pin) ? 1 : 0;
+}
+
+/* ======================== MAIN ======================== */
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    GPIO_InitAll();
+    TIM2_Init();
+    ADC1_Init();
+
+    uint8_t lastA=0, lastB=0, lastC=0;
+
+    while(1)
+    {
+        uint32_t now = __HAL_TIM_GET_COUNTER(&htim2);
+        
+        //alpha=mapAlpha(ADC_read());
+        alpha = 278;
+
+        uint8_t EN = READ(EN_PORT, EN_PIN);
+        uint8_t curA = READ(IN1_PORT, IN1_PIN);
+        uint8_t curB = READ(IN2_PORT, IN2_PIN);
+        uint8_t curC = READ(IN3_PORT, IN3_PIN);
+
+        if(!EN)
+        {
+            GPIOC->BSRR = (OUT1_PIN | OUT4_PIN | OUT6_PIN) << 16U;
+            GPIOD->BSRR = (OUT2_PIN | OUT3_PIN) << 16U;
+            GPIOB->BSRR = (OUT5_PIN) << 16U;
+
+            SA1=A11; SA2=A21;
+            SB1=B11; SB2=B21;
+            SC1=C11; SC2=C21;
+
+            kA1=kA2=kB1=kB2=kC1=kC2=0;
+            lastA=lastB=lastC=0;
+            continue;
+        }
+
+        /* ======================== FSM A1 ======================== */
+        switch(SA1)
+        {
+            case A11:
+                if(curA==0 && lastA==1) SA1=A12;
+                break;
+            case A12:
+                tStartA1=now;
+                SA1=A13;
+                break;
+            case A13:
+                if(ELAPSED(tStartA1,now) >= alpha + kA1*T)
+                {
+                    GPIOC->BSRR = OUT1_PIN | OUT6_PIN;
+                    SA1=A14;
+                }
+                break;
+            case A14:
+                if(ELAPSED(tStartA1,now) >= alpha + kA1*T + PULSE_WIDTH_US)
+                {
+                    GPIOC->BSRR = (OUT1_PIN | OUT6_PIN) << 16U;
+                    kA1++;
+                    if(kA1 >= n) { kA1=0; SA1=A11; }
+                    else SA1=A13;
+                }
+                break;
+        }
+
+        /* ======================== FSM A2 ======================== */
+        switch(SA2)
+        {
+            case A21:
+                if(curA==1 && lastA==0) SA2=A22;
+                break;
+            case A22:
+                tStartA2=now;
+                SA2=A23;
+                break;
+            case A23:
+                if(ELAPSED(tStartA2,now) >= alpha + kA2*T)
+                {
+                    GPIOC->BSRR = OUT4_PIN;
+                    GPIOD->BSRR = OUT3_PIN;
+                    SA2=A24;
+                }
+                break;
+            case A24:
+                if(ELAPSED(tStartA2,now) >= alpha + kA2*T + PULSE_WIDTH_US)
+                {
+                    GPIOC->BSRR = OUT4_PIN << 16U;
+                    GPIOD->BSRR = OUT3_PIN << 16U;
+                    kA2++;
+                    if(kA2 >= n) { kA2=0; SA2=A21; }
+                    else SA2=A23;
+                }
+                break;
+        }
+
+        /* ======================== FSM B1 ======================== */
+        switch(SB1)
+        {
+            case B11:
+                if(curB==0 && lastB==1) SB1=B12;
+                break;
+            case B12:
+                tStartB1=now;
+                SB1=B13;
+                break;
+            case B13:
+                if(ELAPSED(tStartB1,now) >= alpha + kB1*T)
+                {
+                    GPIOD->BSRR = OUT2_PIN | OUT3_PIN;
+                    SB1=B14;
+                }
+                break;
+            case B14:
+                if(ELAPSED(tStartB1,now) >= alpha + kB1*T + PULSE_WIDTH_US)
+                {
+                    GPIOD->BSRR = (OUT2_PIN | OUT3_PIN) << 16U;
+                    kB1++;
+                    if(kB1 >= n) { kB1=0; SB1=B11; }
+                    else SB1=B13;
+                }
+                break;
+        }
+
+        /* ======================== FSM B2 ======================== */
+        switch(SB2)
+        {
+            case B21:
+                if(curB==1 && lastB==0) SB2=B22;
+                break;
+            case B22:
+                tStartB2=now;
+                SB2=B23;
+                break;
+            case B23:
+                if(ELAPSED(tStartB2,now) >= alpha + kB2*T)
+                {
+                    GPIOB->BSRR = OUT5_PIN;
+                    GPIOC->BSRR = OUT6_PIN;
+                    SB2=B24;
+                }
+                break;
+            case B24:
+                if(ELAPSED(tStartB2,now) >= alpha + kB2*T + PULSE_WIDTH_US)
+                {
+                    GPIOB->BSRR = OUT5_PIN << 16U;
+                    GPIOC->BSRR = OUT6_PIN << 16U;
+                    kB2++;
+                    if(kB2 >= n) { kB2=0; SB2=B21; }
+                    else SB2=B23;
+                }
+                break;
+        }
+
+        /* ======================== FSM C1 ======================== */
+        switch(SC1)
+        {
+            case C11:
+                if(curC==0 && lastC==1) SC1=C12;
+                break;
+            case C12:
+                tStartC1=now;
+                SC1=C13;
+                break;
+            case C13:
+                if(ELAPSED(tStartC1,now) >= alpha + kC1*T)
+                {
+                    GPIOC->BSRR = OUT4_PIN;
+                    GPIOB->BSRR = OUT5_PIN;
+                    SC1=C14;
+                }
+                break;
+            case C14:
+                if(ELAPSED(tStartC1,now) >= alpha + kC1*T + PULSE_WIDTH_US)
+                {
+                    GPIOC->BSRR = OUT4_PIN << 16U;
+                    GPIOB->BSRR = OUT5_PIN << 16U;
+                    kC1++;
+                    if(kC1 >= n) { kC1=0; SC1=C11; }
+                    else SC1=C13;
+                }
+                break;
+        }
+
+        /* ======================== FSM C2 ======================== */
+        switch(SC2)
+        {
+            case C21:
+                if(curC==1 && lastC==0) SC2=C22;
+                break;
+            case C22:
+                tStartC2=now;
+                SC2=C23;
+                break;
+            case C23:
+                if(ELAPSED(tStartC2,now) >= alpha + kC2*T)
+                {
+                    GPIOC->BSRR = OUT1_PIN;
+                    GPIOD->BSRR = OUT2_PIN;
+                    SC2=C24;
+                }
+                break;
+            case C24:
+                if(ELAPSED(tStartC2,now) >= alpha + kC2*T + PULSE_WIDTH_US)
+                {
+                    GPIOC->BSRR = OUT1_PIN << 16U;
+                    GPIOD->BSRR = OUT2_PIN << 16U;
+                    kC2++;
+                    if(kC2 >= n) { kC2=0; SC2=C21; }
+                    else SC2=C23;
+                }
+                break;
+        }
+
+        lastA=curA;
+        lastB=curB;
+        lastC=curC;
+    }
+}
+
+/* ======================== INIT FUNCTIONS ======================== */
+void GPIO_InitAll(void)
+{
+    GPIO_InitTypeDef g={0};
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_GPIOD_CLK_ENABLE();
+    __HAL_RCC_GPIOE_CLK_ENABLE();
+
+    g.Mode=GPIO_MODE_OUTPUT_PP;
+    g.Pull=GPIO_NOPULL;
+    g.Speed=GPIO_SPEED_FREQ_HIGH;
+
+    g.Pin=OUT1_PIN; HAL_GPIO_Init(OUT1_PORT,&g);
+    g.Pin=OUT2_PIN; HAL_GPIO_Init(OUT2_PORT,&g);
+    g.Pin=OUT3_PIN; HAL_GPIO_Init(OUT3_PORT,&g);
+    g.Pin=OUT4_PIN; HAL_GPIO_Init(OUT4_PORT,&g);
+    g.Pin=OUT5_PIN; HAL_GPIO_Init(OUT5_PORT,&g);
+    g.Pin=OUT6_PIN; HAL_GPIO_Init(OUT6_PORT,&g);
+
+    g.Mode=GPIO_MODE_INPUT;
+    g.Pull=GPIO_NOPULL;
+    g.Pin=IN1_PIN; HAL_GPIO_Init(IN1_PORT,&g);
+    g.Pin=IN2_PIN; HAL_GPIO_Init(IN2_PORT,&g);
+    g.Pin=IN3_PIN; HAL_GPIO_Init(IN3_PORT,&g);
+
+    g.Pull=GPIO_PULLDOWN;
+    g.Pin=EN_PIN;
+    HAL_GPIO_Init(EN_PORT,&g);
+}
+
+void TIM2_Init(void)
+{
+    __HAL_RCC_TIM2_CLK_ENABLE();
+    htim2.Instance=TIM2;
+    htim2.Init.Prescaler=84-1;
+    htim2.Init.CounterMode=TIM_COUNTERMODE_UP;
+    htim2.Init.Period=TIMER_FREE_RUN;
+    HAL_TIM_Base_Init(&htim2);
+    HAL_TIM_Base_Start(&htim2);
+}
+
+void ADC1_Init(void)
+{
+    __HAL_RCC_ADC1_CLK_ENABLE();
+    hadc1.Instance=ADC1;
+    hadc1.Init.ClockPrescaler=ADC_CLOCK_SYNC_PCLK_DIV4;
+    hadc1.Init.Resolution=ADC_RESOLUTION_12B;
+    hadc1.Init.ScanConvMode=DISABLE;
+    hadc1.Init.ContinuousConvMode=DISABLE;
+    hadc1.Init.ExternalTrigConvEdge=ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.DataAlign=ADC_DATAALIGN_RIGHT;
+    hadc1.Init.NbrOfConversion=1;
+    HAL_ADC_Init(&hadc1);
+}
+
+uint16_t ADC_read(void)
+{
+    ADC_ChannelConfTypeDef s={0};
+    s.Channel=ADC_CHANNEL;
+    s.Rank=1;
+    s.SamplingTime=ADC_SAMPLETIME_15CYCLES;
+    HAL_ADC_ConfigChannel(&hadc1,&s);
+    HAL_ADC_Start(&hadc1);
+    HAL_ADC_PollForConversion(&hadc1,10);
+    uint16_t val=HAL_ADC_GetValue(&hadc1);
+    HAL_ADC_Stop(&hadc1);
+    return val;
+}
+
+uint16_t mapAlpha(uint16_t adc)
+{
+    return (uint16_t)(((uint32_t)adc*10000U)/4095U);
+}
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef o={0};
+    RCC_ClkInitTypeDef c={0};
+    __HAL_RCC_PWR_CLK_ENABLE();
+
+    __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+    
+    o.OscillatorType=RCC_OSCILLATORTYPE_HSE;
+    o.HSEState=RCC_HSE_ON;
+    o.PLL.PLLState=RCC_PLL_ON;
+    o.PLL.PLLSource=RCC_PLLSOURCE_HSE;
+    o.PLL.PLLM=8;
+    o.PLL.PLLN=336;
+    o.PLL.PLLP=RCC_PLLP_DIV2;
+    o.PLL.PLLQ=7;
+    HAL_RCC_OscConfig(&o);
+
+    c.ClockType=RCC_CLOCKTYPE_SYSCLK|RCC_CLOCKTYPE_HCLK|
+                RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+    c.SYSCLKSource=RCC_SYSCLKSOURCE_PLLCLK;
+    c.AHBCLKDivider=RCC_SYSCLK_DIV1;
+    c.APB1CLKDivider=RCC_HCLK_DIV4;
+    c.APB2CLKDivider=RCC_HCLK_DIV2;
+    HAL_RCC_ClockConfig(&c,FLASH_LATENCY_5);
+}
